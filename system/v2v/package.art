@@ -1,15 +1,16 @@
-// packages.v2v — the V2V relative-topology + cooperative-alert consensus PACKAGE.
+// system.v2v — the V2V relative-topology + cooperative-alert consensus PACKAGE.
 //
 // A ROS-style package: it DEFINES nodes + protocol + impl (the algorithm), built
-// ONCE as a linkable lib. It owns NO composition/executable — a user SWP imports
-// it (`import packages.v2v.*`) and assembles OsiV2v into an app composition,
-// linking this package's prebuilt impl.
+// ONCE as a linkable lib (//src/lib:v2v_lib). It owns NO composition/executable —
+// a user SWP imports it (`import system.v2v.*`) and assembles OsiV2v into an app
+// composition, linking this package's prebuilt lib (the in-repo tester at
+// system/v2v_tester/ does exactly that).
 //
 // Algorithm plane: the SLAM estimator + the consensus. The mesh TRANSPORT is a
-// SEPARATE package (packages.meshtastic) that PROVIDES the V2vBeaconStream this
+// SEPARATE package (system.meshtastic) that PROVIDES the V2vBeaconStream this
 // package consumes — so any transport can feed v2v.
 
-package packages.v2v
+package system.v2v
 
 
 // ─── Beacon wire types (estimator-facing) ────────────────────────────────────
@@ -96,7 +97,7 @@ message InjectBeaconReply {
 // ─── Interfaces ─────────────────────────────────────────────────────────────
 
 // Beacon pub/sub — a TRANSPORT (provider) → OsiV2v (consumer). DEFINED here (v2v
-// consumes it); packages.meshtastic PROVIDES it. Any transport that provides this
+// consumes it); system.meshtastic PROVIDES it. Any transport that provides this
 // stream can feed v2v.
 interface senderReceiver V2vBeaconStream {
     data Beacon beacon

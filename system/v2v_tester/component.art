@@ -1,0 +1,28 @@
+// v2v_tester — the dev/test app that starts the OsiV2v node in isolation.
+//
+// A SEPARATE package (`package system.v2v_tester`, at system/v2v_tester/) that
+// IMPORTS system.v2v and prototypes OsiV2v — exactly how an EXTERNAL workspace
+// consumes the package: the composition LINKS the prebuilt //src/lib:v2v_lib +
+// //src/impl:v2v_impl (the imported node is NOT regenerated). This in-repo tester
+// proves the import/link path without a second repo.
+//
+// gen-app --kind fc on THIS file emits the runnable under apps/ (gitignored) that
+// `theia install` stages + `theia start` runs; gen-manifest reads the cluster.
+//
+// v2v-only harness: OsiV2v's `beacons_in` receiver is left unconnected — the RF
+// probe (test/v2v.robot) feeds beacons through V2vCtlIf.InjectBeacon over TIPC
+// (the port connector) and reads back GetAlertDecision / GetConstellation, so the
+// estimator + consensus are exercised in isolation without the mesh transport
+// (system.meshtastic is a SEPARATE package a full app would also compose).
+
+package system.v2v_tester
+
+import system.v2v.*
+
+composition V2vTester {
+    prototype OsiV2v v2v
+}
+
+cluster V2vTesterRig {
+    composition V2vTester app
+}

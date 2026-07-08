@@ -19,7 +19,7 @@ from robot.api.deco import keyword, library
 
 # test/v2v_lib.py → package repo root.
 _WS = Path(__file__).resolve().parents[1]
-# OsiV2v's TIPC service type (packages.v2v OsiV2v = 0x800100A0).
+# OsiV2v's TIPC service type (system.v2v OsiV2v = 0x800100A0).
 _NODE_TIPC_DEC = 0x800100A0
 # The alert topic the probe drives consensus on.
 _TOPIC = 0
@@ -57,7 +57,7 @@ class V2vProbeLib:
         # tipc address + V2vCtlIf ports) — NOT the app composition.art, which
         # only prototypes OsiV2v (imported) and has no NodeDecl for the probe's
         # RemoteRef namespace to bind.
-        art = _WS / "packages" / "v2v" / "package.art"
+        art = _WS / "system" / "v2v" / "package.art"
         proto = _WS / "proto"
         ctx = ArtheiaContext(str(art), proto_root=str(proto))
         # CRITICAL: bind the probe's OWN source at a UNIQUE instance, NOT OsiV2v's

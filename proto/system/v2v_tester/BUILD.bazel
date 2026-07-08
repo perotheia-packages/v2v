@@ -1,0 +1,21 @@
+# nanopb sources for the system.v2v_tester package (the tester app). gen-app
+# --kind fc (--proto-out proto) writes v2v_tester.proto AND v2v_tester.options
+# here (auto-pins every string/bytes field to a fixed char[]; override per field
+# with an .art `[max_size:N]`). Both feed this genrule (.options auto-loaded by
+# nanopb). .pb.{c,h} are BUILT, not committed. fc-mode emits no proto BUILD, so
+# this scaffold shim supplies it (the aggregate //proto:platform_protos links it).
+package(default_visibility = ["//visibility:public"])
+
+genrule(
+    name = "v2v_tester_pb",
+    srcs = ["v2v_tester.proto"] + glob(["v2v_tester.options"], allow_empty = True),
+    outs = ["v2v_tester.pb.c", "v2v_tester.pb.h"],
+    cmd = "set -e;"
+        + " in_dir=$$(dirname $(location v2v_tester.proto));"
+        + " out_dir=$$(dirname $(location v2v_tester.pb.c));"
+        + " nanopb_generator -I $$in_dir -D $$out_dir v2v_tester.proto;",
+    local = True,
+)
+filegroup(name = "v2v_tester_pb_c", srcs = ["v2v_tester.pb.c"])
+filegroup(name = "v2v_tester_pb_h", srcs = ["v2v_tester.pb.h"])
+filegroup(name = "v2v_tester_proto", srcs = ["v2v_tester.proto"])

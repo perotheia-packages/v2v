@@ -1,8 +1,8 @@
-# FIRST-TIME-ONLY (regenerated with --force). source: packages/v2v/package.art
+# FIRST-TIME-ONLY (regenerated with --force). source: system/v2v/package.art
 #
-# Impl slice — handler bodies. The user owns this BUILD.bazel after
-# first emit (you may want to add per-FC test_*.cc files; gen-app
-# won't reach in and squash that).
+# Impl slice — handler bodies + the hand-written algorithm. The user owns this
+# BUILD.bazel after first emit (gen-app won't reach in and squash the custom
+# v2v_algo target / the state<-algo dep).
 
 load("@rules_cc//cc:defs.bzl", "cc_library")
 
@@ -14,7 +14,7 @@ package(default_visibility = ["//visibility:public"])
 # its own linalg (Gauss elim), NO Eigen/Ceres/GTSAM — so no cross-compile sysroot
 # friction. Self-contained (no Theia/runtime deps), unit-testable in isolation.
 # The node handlers (OsiV2v_handlers.cc) link this; the py↔cpp parity gate
-# (test/parity) tests these exact headers via a symlink.
+# (test/parity) tests these exact headers via a symlink → src/impl/algo.
 cc_library(
     name = "v2v_algo",
     hdrs = [
@@ -32,7 +32,7 @@ cc_library(
 )
 
 # State structs (write-once, app-owned). A leaf header-only target so
-# BOTH the lib (which #includes "impl/<Node>_state.hh" as the GenServer
+# BOTH the lib (which #includes "impl/OsiV2v_state.hh" as the GenServer
 # State type) and the impl can depend on it WITHOUT a lib<->impl cycle:
 #   v2v_state  ←  lib  ←  impl
 cc_library(
@@ -40,9 +40,10 @@ cc_library(
     hdrs = [
         "OsiV2v_state.hh",
     ],
-    # The lib #includes this as "impl/OsiV2v_state.hh" (include root = package
-    # dir, one above impl/); the state header itself #includes "algo/<x>.hpp"
-    # (include root = impl dir). Provide BOTH roots.
+    # The lib #includes this as "impl/OsiV2v_state.hh" (include root = src/, one
+    # above impl/); the state header itself #includes "algo/<x>.hpp" (root = impl
+    # dir) and "system/v2v/v2v.pb.h" (from the proto lib). Provide both local
+    # roots; the proto include comes via :v2v_proto below.
     includes = [
         "..",
         ".",
@@ -50,6 +51,7 @@ cc_library(
     copts = ["-std=c++17", "-fPIC"],
     deps = [
         ":v2v_algo",                              # OsiV2v_state.hh holds the algo
+        "//proto/system/v2v:v2v_proto",           # ConstellationVertex (raw pb cache)
         "@pero_theia//platform/runtime:runtime",
     ],
 )
@@ -66,7 +68,7 @@ cc_library(
         "-fPIC",
     ],
     deps = [
-        "//packages/v2v/lib:v2v_lib",
+        "//src/lib:v2v_lib",
         ":v2v_state",
         ":v2v_algo",
     ],

@@ -25,7 +25,7 @@
 #include "algo/beacons.hpp"
 #include "algo/estimator.hpp"
 #include "algo/consensus.hpp"          // meshtopo::ConsensusNode (HANDOFF2)
-#include "packages/v2v/v2v.pb.h"   // ConstellationVertex (raw pb cache)
+#include "system/v2v/v2v.pb.h"   // ConstellationVertex (raw pb cache)
 
 namespace ara::v2v {
 
@@ -76,7 +76,7 @@ struct OsiV2vState {
     // ---- last broadcast constellation (for the partial-update diff + getter) ----
     uint64_t generation   = 0;
     int      anchor_track = -1;
-    std::map<int, packages_v2v_ConstellationVertex> last_vertices;
+    std::map<int, system_v2v_ConstellationVertex> last_vertices;
 };
 
 }  // namespace ara::v2v

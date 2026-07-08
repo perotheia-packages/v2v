@@ -42,12 +42,18 @@ try:
 except Exception:               # not generated yet → empty workspace
     _APPS = DeploymentLayer()
 
-# Every process the apps base declares (bind each to the one machine below).
+# Every process + application the apps base declares (bind each to the one
+# machine below). The base's application(s) come from gen-manifest, named after
+# the composition's package (e.g. `sanity_tester`), NOT a fixed "apps" — so bind
+# host_machine onto EACH by name rather than appending a hardcoded app (which
+# would leave the real one host-less and add an empty duplicate).
 from artheia.manifest.deployment import _members as _set_members
 _PROCESS_NAMES = sorted(p.name for p in _set_members(_APPS.execution.processes))
+_APP_NAMES = sorted(a.name for a in _set_members(_APPS.applications.applications))
 
-# The deploy delta: one machine "central"; every app process bound to it; one
-# AA ("apps") grouping them on that host. Combined onto the apps base.
+# The deploy delta: one machine "central"; every app process + application bound
+# to it. Combined onto the apps base. If the base declares no application yet
+# (empty workspace), fall back to a single "apps" AA so the bootstrap still runs.
 RIG = _APPS.combine(DeploymentLayer(
     machines=MachineSetLayer(machines={
         MachineLayer(name="central", arch=Explicit("x86_64"),
@@ -58,7 +64,8 @@ RIG = _APPS.combine(DeploymentLayer(
         for n in _PROCESS_NAMES
     }),
     applications=ApplicationSetLayer(applications={
-        Append(ApplicationLayer(name="apps", host_machine=Explicit("central"))),
+        Append(ApplicationLayer(name=a, host_machine=Explicit("central")))
+        for a in (_APP_NAMES or ["apps"])
     }),
 ))
 

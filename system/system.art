@@ -1,16 +1,13 @@
 // v2v — workspace aggregator: `artheia parse system/system.art` validates the
-// whole tree (this package's dev/test app + the framework imports). Lives at the
-// workspace root as `package system`; importing system.apps.* makes the resolver
-// use system/apps/component.art (the real cluster) as that package's entry file.
-// A system.art INSIDE system/apps/ would shadow component.art (_PKG_ENTRY_PRIORITY
-// prefers system.art) and resolve the forward-decl STUB instead. The real cluster
-// body is in system/apps/component.art.
+// whole package tree. `package system`, importing ONLY system.v2v_tester.*
+// (which transitively pulls system.v2v). NO supervisor/platform import — the
+// supervisor is a DEPLOY-time fabric resolved from $THEIA_ROOT by `theia
+// manifest`, never referenced from ART. The tester's cluster (V2vTesterRig) is
+// forward-declared here so the aggregate parse resolves before the C++ exists;
+// its real body is in system/v2v_tester/component.art.
 
 package system
 
-import system.supervisor.*
-import system.apps.*
+import system.v2v_tester.*
 
-// The package's own single-node app cluster (defined with a body in
-// system/apps/component.art). Forward-declared here for the aggregate parse.
-extern cluster V2vRig { }
+extern cluster V2vTesterRig { }

@@ -1,18 +1,19 @@
-# //proto:platform_protos — the nanopb wire types the gen-app lib links. This
-# workspace builds its OWN app proto (system/apps, nanopb-compiled below) + pulls
-# the runtime control proto from @pero_theia. (The framework aggregates all the
-# FC protos under //platform/proto; a consuming workspace only needs its own app
-# proto + the runtime one — the lib #includes "system/apps/apps.pb.h". The app
-# proto lives under proto/, never mixed with the framework's platform/proto/.)
+# //proto:platform_protos — the nanopb wire types the TESTER app lib links. The
+# tester (system.v2v_tester) #includes "system/v2v_tester/v2v_tester.pb.h";
+# this aggregate nanopb-compiles that proto (genrule below) + pulls the runtime
+# control proto from @pero_theia. The PACKAGE's own proto (system/v2v) is a
+# SEPARATE, self-contained target (//proto/system/v2v:v2v_proto) the tester
+# lib links directly — not folded in here. Proto lives under proto/, never mixed
+# with the framework's platform/proto/.
 load("@rules_cc//cc:defs.bzl", "cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
     name = "platform_protos",
-    srcs = ["//proto/system/apps:apps_pb_c"],
-    hdrs = ["//proto/system/apps:apps_pb_h"],
-    includes = ["."],   # callers #include "system/apps/apps.pb.h"
+    srcs = ["//proto/system/v2v_tester:v2v_tester_pb_c"],
+    hdrs = ["//proto/system/v2v_tester:v2v_tester_pb_h"],
+    includes = ["."],   # callers #include "system/v2v_tester/v2v_tester.pb.h"
     copts = ["-fPIC"],
     deps = ["@pero_theia//platform/runtime:runtime_proto_cc"],
 )
