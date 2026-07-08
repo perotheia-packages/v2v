@@ -1,10 +1,21 @@
 // User handler bodies for OsiV2v — the V2V relative-topology SLAM node.
 //
 // Consumes Beacons (from the Meshtastic transport over V2vBeaconStream), runs
-// the windowed factor-graph SLAM estimator (impl/v2v/), holds the constellation
-// STATE (GetConstellation serves it), and BROADCASTS vertex-format partial
-// updates ON CHANGE (ConstellationStream). Per-vertex node-metrics: estimated
-// distance to the gauge anchor + velocity vector in NED. See package.art.
+// the windowed factor-graph SLAM estimator (impl/algo — the dependency-free,
+// Python-parity meshtopo C++ port), holds the constellation STATE
+// (GetConstellation serves it), and BROADCASTS vertex-format partial updates ON
+// CHANGE (ConstellationStream). Per-vertex node-metrics: estimated distance to
+// the gauge anchor + velocity vector in NED. See package.art.
+//
+// ALGO: meshtopo (tts cpp/include/meshtopo — HANDOFF_CPP_V2V + HANDOFF2). The
+// estimator is a drop-in. meshtopo::ConsensusNode is ONE scalar belief per
+// (vehicle, topic), so multi-topic consensus is a map<topic, ConsensusNode> in
+// state, each stepped from that topic's slice of the heard-beacon alerts. The
+// beacon's piggybacked AlertBeliefs (HANDOFF2 §2) ride in a parallel
+// pending_alerts, since meshtopo::Beacon (estimator-only) has no alerts field.
+//
+// Config: all knobs are STATIC params (config/v2v.json), read once in init().
+// No on_config_update / per dependency.
 
 #include "lib/OsiV2v.hh"
 
@@ -16,9 +27,11 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
-#include "algo/beacon.hpp"
+#include "algo/beacons.hpp"
 #include "algo/estimator.hpp"
+#include "algo/consensus.hpp"
 
 namespace ara::v2v {
 
@@ -30,33 +43,46 @@ uint64_t now_ns_() {
             std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-// nanopb Beacon (fixed char[] fields, per osi.options) → internal v2v::Beacon.
-::ara::osi::v2v::Beacon decode_beacon(const Beacon& b) {
-    ::ara::osi::v2v::Beacon out;
+// nanopb Beacon (fixed char[] fields, per v2v.options) → estimator beacon + its
+// piggybacked alert beliefs.
+void decode_beacon(const Beacon& b, ::meshtopo::Beacon& out,
+                   std::vector<AlertBeliefRaw>& alerts_out) {
     out.t           = b.t;
     out.eid         = b.eid;        // char[] — direct
     out.seq         = b.seq;
     out.heading_deg = b.heading_deg;
     out.speed_mps   = b.speed_mps;
+    out.neighbors.clear();
     for (pb_size_t i = 0; i < b.neighbors_count && i < 16; ++i) {
         out.neighbors.push_back({std::string(b.neighbors[i].neighbor_eid),
                                  b.neighbors[i].rssi});
     }
-    // HANDOFF2 §2 — the piggybacked alert beliefs (one per topic).
+    alerts_out.clear();
     for (pb_size_t i = 0; i < b.alerts_count && i < 8; ++i) {
-        ::ara::osi::v2v::AlertBelief a;
+        AlertBeliefRaw a;
         a.topic   = static_cast<uint8_t>(b.alerts[i].topic);
         a.mu      = b.alerts[i].mu;
         a.lam     = b.alerts[i].lam;
         a.witness = b.alerts[i].witness;
-        out.alerts.push_back(a);
+        alerts_out.push_back(a);
     }
-    return out;
+}
+
+// The anchor track meshtopo uses internally: the most-observed track (ties → the
+// smallest id, matching meshtopo::TopologyEstimator::anchor_track). EstimateResult
+// exposes `present` (track → frames seen), so we recompute it here.
+int anchor_from_present(const std::map<int, std::vector<int>>& present) {
+    int best = -1; size_t best_seen = 0;
+    for (const auto& [tr, frames] : present) {
+        if (frames.size() > best_seen) { best_seen = frames.size(); best = tr; }
+    }
+    return best;
 }
 
 }  // namespace
 
-// init: load params, build the estimator, kick the solve tick.
+// init: load static params (config/v2v.json), build the estimator, kick the
+// solve tick.
 void OsiV2v::init(OsiV2vState& s) {
     auto cfg = ::theia::runtime::get_config().node(kNodeName);
     s.window            = static_cast<uint32_t>(cfg.u32("window", 10));
@@ -70,11 +96,12 @@ void OsiV2v::init(OsiV2vState& s) {
     s.est_cfg.sigma_odom  = cfg.f64("sigma_odom", 1.5);
     s.est_cfg.anchor_sigma = cfg.f64("anchor_sigma", 0.5);
     s.est_cfg.huber_delta = cfg.f64("huber_delta", 6.0);
-    s.est = std::make_shared<::ara::osi::v2v::TopologyEstimator>(s.est_cfg);
+    s.est = std::make_shared<::meshtopo::TopologyEstimator>(s.est_cfg);
 
-    // Cooperative-alert consensus (HANDOFF2 §4). Defaults are the tuned values;
-    // the caps are load-bearing (§5.1). Reuse the estimator's stitch keying so
-    // alerts survive EID rotation.
+    // Cooperative-alert consensus (HANDOFF2 §4). The caps are load-bearing
+    // (§5.1). n_decisions=1 → a binary topic (production shape); stitch keys
+    // alerts by track so they survive EID rotation.
+    s.con_cfg.n_decisions      = 1;
     s.con_cfg.sigma_witness    = cfg.f64("c_sigma_witness", 0.05);
     s.con_cfg.sigma_uninformed = cfg.f64("c_sigma_uninformed", 2.0);
     s.con_cfg.sigma_consensus  = cfg.f64("c_sigma_consensus", 0.1);
@@ -83,27 +110,65 @@ void OsiV2v::init(OsiV2vState& s) {
     s.con_cfg.damping          = cfg.f64("c_damping", 0.5);
     s.con_cfg.lost_after_s     = cfg.f64("c_lost_after_s", 15.0);
     s.con_cfg.stitch           = true;   // key alerts by track (§3.2)
-    s.con = std::make_shared<::ara::osi::v2v::AlertConsensus>(s.con_cfg);
+    s.con.clear();                       // topics created lazily on first step
 
-    // Consume the Beacon group (Meshtastic produces it). pg_join routes each
-    // multicast Beacon into this node's handle_cast(Beacon) below.
+    // Consume the Beacon group (Meshtastic multicasts it → handle_cast) + produce
+    // the ConstellationUpdate group (GUI/firehose consumes it). pg_join/pg_watch
+    // are blocking CALLs to the supervisor's PG allocator — SAFE here now that
+    // main.cc wires + starts config_mux BEFORE node.start() (init() runs on a
+    // pumping stack, OTP-style).
     pg_join<Beacon>();
-    // Produce the ConstellationUpdate group (the GUI/firehose pg_join it).
     pg_watch<ConstellationUpdate>();
 
-    log().info(std::string("osi v2v up — SLAM estimator "
+    log().info(std::string("osi v2v up — meshtopo SLAM estimator "
         "(window=") + std::to_string(s.window) +
         ", K=" + std::to_string(s.k_neighbors) +
         ", interval=" + std::to_string(s.beacon_interval_s) + "s)");
 
-    // First solve tick after one beacon interval.
+    // First solve tick after one beacon interval (also arms the PG groups).
     ::theia::runtime::send_after(::theia::runtime::process_timers(),
         static_cast<uint32_t>(s.beacon_interval_s * 1000.0), *this, "solve");
 }
 
-// handle_cast(Beacon): accrue the decoded beacon into the current frame bucket.
+// handle_cast(Beacon): accrue the decoded beacon into the current frame bucket,
+// keeping its piggybacked alert beliefs alongside for the consensus round.
 void OsiV2v::handle_cast(const Beacon& msg, OsiV2vState& s) {
-    s.pending.push_back(decode_beacon(msg));
+    ::meshtopo::Beacon bc;
+    std::vector<AlertBeliefRaw> alerts;
+    decode_beacon(msg, bc, alerts);
+    s.pending.push_back(std::move(bc));
+    s.pending_alerts.push_back(std::move(alerts));
+}
+
+// One consensus round for all topics present in this round's heard beacons.
+// meshtopo::ConsensusNode is per (vehicle, topic); we drive each topic's node
+// from the beacons that carry an AlertBelief for it, building HeardBelief with
+// the sender's (eta, lam, witness). A topic node is created lazily.
+static void consensus_round(OsiV2vState& s, double t) {
+    std::map<uint8_t, std::vector<::meshtopo::HeardBelief>> by_topic;
+    for (size_t i = 0; i < s.pending.size(); ++i) {
+        const ::meshtopo::Beacon& bc = s.pending[i];
+        for (const AlertBeliefRaw& a : s.pending_alerts[i]) {
+            // sender's belief in information form: eta = mu*lam.
+            ::meshtopo::HeardBelief hb;
+            hb.beacon  = &bc;
+            hb.lam     = a.lam;
+            hb.eta     = a.mu * a.lam;
+            hb.witness = a.witness;
+            by_topic[a.topic].push_back(hb);
+        }
+    }
+    for (auto& [topic, heard] : by_topic) {
+        auto it = s.con.find(topic);
+        if (it == s.con.end()) {
+            // A topic we don't own an observation for yet: seed an UNINFORMED
+            // node (weak prior at x_uninformed) that fuses the heard beliefs.
+            it = s.con.emplace(topic,
+                ::meshtopo::ConsensusNode(s.con_cfg, /*is_witness=*/false,
+                                          /*witness_decision=*/0)).first;
+        }
+        it->second.step(t, heard);
+    }
 }
 
 // handle_info "solve": close the current frame, run the windowed estimate, and
@@ -113,22 +178,20 @@ void OsiV2v::handle_info(const char* info, OsiV2vState& s) {
     const uint32_t period_ms =
         static_cast<uint32_t>((s.beacon_interval_s > 0 ? s.beacon_interval_s : 5.0) * 1000.0);
 
-    // Close the frame (even an empty one keeps the time axis monotone). The frame
-    // time is the median pending beacon t, else a synthetic interval clock.
     const double t = s.frames.empty()
         ? 0.0
         : s.frame_times.back() + s.beacon_interval_s;
     if (!s.pending.empty()) {
         // Cooperative-alert consensus round: fuse THIS round's heard beacons'
         // alert beliefs before the pending frame is moved into the window. The
-        // consensus clock is monotone in beacon intervals (§5.4 — timeouts are in
-        // rounds, not wall time), so it stays consistent with lost_after_s.
+        // consensus clock is monotone in beacon intervals (§5.4).
         s.con_t += s.beacon_interval_s;
-        if (s.con) s.con->step(s.con_t, s.pending);
+        consensus_round(s, s.con_t);
 
         s.frames.push_back(std::move(s.pending));
         s.frame_times.push_back(s.frames.back().empty() ? t : s.frames.back().front().t);
         s.pending.clear();
+        s.pending_alerts.clear();
     }
     // Slide the window: keep the latest `window` frames.
     while (s.frames.size() > s.window) {
@@ -138,28 +201,26 @@ void OsiV2v::handle_info(const char* info, OsiV2vState& s) {
 
     if (!s.frames.empty()) {
         auto res = s.est->estimate(s.frames, s.frame_times);
-        s.anchor_track = res.anchor;
+        const int anchor = anchor_from_present(res.present);
+        s.anchor_track = anchor;
 
-        // Build the partial update: a vertex per track whose pose changed beyond
-        // an epsilon (or is new). Anchor position = origin in the local frame; the
-        // NED metric is the range to the anchor + the velocity mapped into NED.
-        const ::ara::osi::v2v::Vec2 anchor_pos =
-            res.positions.count(res.anchor) ? res.positions.at(res.anchor)
-                                            : ::ara::osi::v2v::Vec2{};
+        const ::meshtopo::Vec2 anchor_pos =
+            res.positions.count(anchor) ? res.positions.at(anchor)
+                                        : ::meshtopo::Vec2{};
 
         packages_v2v_ConstellationUpdate upd =
             packages_v2v_ConstellationUpdate_init_zero;
         upd.gen          = ++s.generation;
         upd.ts_ns        = now_ns_();
-        upd.anchor_track = static_cast<uint32_t>(res.anchor < 0 ? 0 : res.anchor);
+        upd.anchor_track = static_cast<uint32_t>(anchor < 0 ? 0 : anchor);
         pb_size_t nv = 0;
         constexpr double kEps = 0.5;   // metres; below this a track is "unchanged"
 
         for (const auto& kv : res.positions) {
             if (nv >= 64) break;
             const int tr = kv.first;
-            const ::ara::osi::v2v::Vec2& p = kv.second;
-            const ::ara::osi::v2v::Vec2& v = res.velocities.at(tr);
+            const ::meshtopo::Vec2& p = kv.second;
+            const ::meshtopo::Vec2& v = res.velocities.at(tr);
 
             packages_v2v_ConstellationVertex vert =
                 packages_v2v_ConstellationVertex_init_zero;
@@ -167,17 +228,14 @@ void OsiV2v::handle_info(const char* info, OsiV2vState& s) {
             vert.track_id       = static_cast<uint32_t>(tr);
             vert.x = p.x; vert.y = p.y;
             vert.vx = v.x; vert.vy = v.y;
-            // NED node-metric: estimated distance to the anchor + NED velocity.
-            // Local frame is gauge-free; we map x→North, y→East (planar, d=0).
             vert.est_distance_m = std::hypot(p.x - anchor_pos.x, p.y - anchor_pos.y);
             vert.vel_n = v.x; vert.vel_e = v.y; vert.vel_d = 0.0;
             vert.mirrored = false;     // (rigid-vs-reflect detector: TODO telemetry)
 
-            // Change-diff: emit only if new or moved > eps.
             auto prev = s.last_vertices.find(tr);
             const bool changed = (prev == s.last_vertices.end()) ||
                 std::hypot(prev->second.x - vert.x, prev->second.y - vert.y) > kEps;
-            s.last_vertices[tr] = vert;     // always cache for GetConstellation
+            s.last_vertices[tr] = vert;
             if (changed) upd.vertices[nv++] = vert;
         }
 
@@ -198,7 +256,6 @@ void OsiV2v::handle_info(const char* info, OsiV2vState& s) {
         }
         upd.vertices_count = nv;
 
-        // Broadcast ONLY when something changed (partial-update-on-change).
         if (nv > 0) broadcast_broadcast_upd(upd);
     }
 
@@ -206,31 +263,10 @@ void OsiV2v::handle_info(const char* info, OsiV2vState& s) {
                                  *this, "solve");
 }
 
-// on_config_update: apply V2vConfig live (rebuild the estimator).
-void OsiV2v::on_config_update(
-        const platform_runtime_ConfigUpdated& cfg, OsiV2vState& s) {
-    packages_v2v_V2vConfig c = packages_v2v_V2vConfig_init_zero;
-    auto stream = pb_istream_from_buffer(
-        reinterpret_cast<const pb_byte_t*>(cfg.config.bytes), cfg.config.size);
-    if (!pb_decode(&stream, packages_v2v_V2vConfig_fields, &c)) {
-        log().warn("on_config_update: V2vConfig decode failed — ignored");
-        return;
-    }
-    if (c.window)       s.window      = c.window;
-    if (c.k_neighbors)  s.k_neighbors = c.k_neighbors;
-    if (c.beacon_interval_s > 0) s.beacon_interval_s = c.beacon_interval_s;
-    if (c.a_dbm)        s.est_cfg.A           = c.a_dbm;
-    if (c.n_exp)        s.est_cfg.n           = c.n_exp;
-    if (c.sigma_rssi)   s.est_cfg.sigma_rssi  = c.sigma_rssi;
-    if (c.sigma_odom)   s.est_cfg.sigma_odom  = c.sigma_odom;
-    if (c.anchor_sigma) s.est_cfg.anchor_sigma = c.anchor_sigma;
-    if (c.huber_delta)  s.est_cfg.huber_delta = c.huber_delta;
-    if (c.gate_vel)     s.gate_vel     = c.gate_vel;
-    if (c.lost_after_s) s.lost_after_s = c.lost_after_s;
-    // Rebuild the estimator (resets the TrackManager — gate/lost take effect).
-    s.est = std::make_shared<::ara::osi::v2v::TopologyEstimator>(s.est_cfg);
-    log().info("v2v config applied (estimator rebuilt)");
-}
+// NOTE: no on_config_update — OsiV2v's knobs are static `params {}` (config/
+// v2v.json), read once in init(). They are NOT etcd/per-backed `config {}`, so
+// the runtime never casts ConfigUpdated to this node and there is no per
+// dependency. To retune, edit config/v2v.json and restart the node.
 
 // GetConstellation: serve the full cached constellation (the getter).
 ConstellationUpdate OsiV2v::handle_call(
@@ -256,12 +292,16 @@ AlertDecision OsiV2v::handle_call(
     packages_v2v_AlertDecision out =
         packages_v2v_AlertDecision_init_zero;
     out.topic = req.topic;
-    if (s.con) {
-        auto st = s.con->state(static_cast<uint8_t>(req.topic), s.con_t);
-        out.mu       = st.mu;
-        out.lam      = st.lam;
-        out.decision = st.decision;
-        out.witness  = st.witness;
+    auto it = s.con.find(static_cast<uint8_t>(req.topic));
+    if (it != s.con.end()) {
+        const ::meshtopo::ConsensusNode& node = it->second;
+        double eta, lam;
+        node.belief(s.con_t, eta, lam);
+        const double mu = (lam > 1e-12) ? eta / lam : 0.5;
+        out.mu       = mu;
+        out.lam      = lam;
+        out.decision = mu > 0.5;      // binary precision-weighted majority vote
+        out.witness  = node.witness;
     } else {
         out.mu = 0.5;
     }
@@ -269,17 +309,21 @@ AlertDecision OsiV2v::handle_call(
 }
 
 // InjectBeacon: the TEST path — a probe injects a neighbour beacon over TIPC when
-// the Meshtastic radio node is disabled (run_on_start=false). It lands in the same
-// `pending` bucket as a radio-decoded beacon, so the next solve tick fuses its
-// alert beliefs into consensus (and the beacon into the SLAM window) exactly as
-// if the radio delivered it.
+// the Meshtastic radio node is disabled. It lands in the same `pending` bucket as
+// a radio-decoded beacon, so the next solve tick fuses its alert beliefs into
+// consensus (and the beacon into the SLAM window) exactly as if the radio
+// delivered it.
 InjectBeaconReply OsiV2v::handle_call(
         const InjectBeaconReq& req, OsiV2vState& s) {
     packages_v2v_InjectBeaconReply out =
         packages_v2v_InjectBeaconReply_init_zero;
-    s.pending.push_back(decode_beacon(req.beacon));
+    ::meshtopo::Beacon bc;
+    std::vector<AlertBeliefRaw> alerts;
+    decode_beacon(req.beacon, bc, alerts);
+    s.pending.push_back(std::move(bc));
+    s.pending_alerts.push_back(std::move(alerts));
     out.accepted = true;
     return out;
 }
 
-}  // namespace ara::osi
+}  // namespace ara::v2v

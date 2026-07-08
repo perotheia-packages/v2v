@@ -1,83 +1,146 @@
-// Cooperative-alert consensus — per-topic binary agreement via broadcast
-// Gaussian BP over the anonymous vehicle mesh (HANDOFF2 / tts consensus.py).
-//
-// Each vehicle holds, PER TOPIC, one scalar belief x ∈ [0,1] as a Gaussian
-// (mu, lam) in information form (eta = lam·mu). A witness carries a tight prior
-// at 0/1; everyone else a weak prior at 0.5. Beliefs ride the beacon; each
-// receiver fuses heard beliefs as Gaussian messages through a smoothness
-// potential, capped by evidence provenance (§5.1 — the load-bearing decision:
-// a crowd of any size must lose to one direct observation). Agreement emerges in
-// a few beacon rounds; the network re-converges when witnesses change.
-//
-// Scalar arithmetic only — no Eigen, no solver, no factor graph. One
-// AlertConsensus instance per vehicle holds every topic it participates in.
-// It reuses the estimator's Stage-1 TrackManager (shared per vehicle) to key
-// neighbours across EID rotation ("stitch" mode); raw-EID keying is the fallback.
-
+// Cooperative-alert consensus -- 1:1 port of mesh_topo/consensus.py per
+// HANDOFF2_CPP_ALERTS.md. One scalar belief per (vehicle, topic); own
+// observation is the Gaussian prior; heard beliefs become smoothness messages
+// capped by evidence provenance (the 1-bit witness flag); per-neighbour
+// damped EMA + expiry. NO echo cancellation -- ablated and removed (HANDOFF2
+// section 5.3); the provenance caps are the echo control. Do not change the
+// section-5 load-bearing decisions.
 #pragma once
-
-#include <cstdint>
-#include <map>
-#include <memory>
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
-#include "beacon.hpp"        // Beacon, AlertBelief (Eigen-free)
+#include "association.hpp"
+#include "beacons.hpp"
 
-namespace ara::osi::v2v {
+namespace meshtopo {
 
-// Tuned defaults — HANDOFF2 §4. The caps are LOAD-BEARING (§5.1):
-// (expected live neighbours) × cap_hearsay < witness prior lam. Do NOT retune
-// past that invariant, or the network converges once and can never change its
-// mind.
+// Decision embedding: N discrete decisions <-> scalar in [0,1).
+// n_decisions == 1 gives bins {0,1}: a binary topic (production shape).
+inline double decision_to_x(int d, int n) { return double(d) / n; }
+inline int x_to_decision(double x, int n) {
+    const double xc = std::min(std::max(x, 0.0), 1.0 - 1e-4);
+    return int(std::lround(xc * n));
+}
+
 struct ConsensusConfig {
-    double sigma_witness    = 0.05;   // witness prior sigma (lam 400)
-    double sigma_uninformed = 2.0;    // uninformed prior sigma at 0.5
-    double sigma_consensus  = 0.1;    // smoothness potential
-    double cap_witness      = 300.0;  // witness-message precision cap
-    double cap_hearsay      = 30.0;   // relayed-message precision cap (§5.1)
-    double damping          = 0.5;    // EMA weight of the new message
-    double lost_after_s     = 15.0;   // message expiry = 3 × beacon interval (5 s)
-    bool   stitch           = false;  // key neighbours by track (true) or raw EID
+    int n_decisions = 10;
+    double sigma_witness = 0.05;     // prior sigma of an informed vehicle
+    double sigma_uninformed = 2.0;   // weak prior of an uninformed vehicle
+    double x_uninformed = 0.5;       // where the weak prior sits
+    double sigma_consensus = 0.1;    // smoothness potential between neighbours
+    double cap_witness = 300.0;      // direct-witness message precision cap
+    double cap_hearsay = 30.0;       // relayed-message precision cap (5.1)
+    double lost_after_s = 3.0;       // neighbour message expiry (3 x interval)
+    double damping = 0.5;            // new-message EMA weight
+    double robust_c = -1.0;          // Huber weight on disagreement; <0 = off
+    bool stitch = false;             // key neighbours by track (else raw EID)
 };
 
-// One topic's readable state.
-struct AlertState {
-    uint8_t topic = 0;
-    double  mu = 0.5;
-    double  lam = 0.25;
-    bool    decision = false;   // mu > 0.5 — the precision-weighted majority vote
-    bool    witness = false;    // am I a direct witness of this topic
+// What a vehicle broadcasts per topic (HANDOFF2 section 2 AlertBelief),
+// paired here with the sender's beacon for keying.
+struct HeardBelief {
+    const Beacon* beacon;   // sender's beacon (eid, heading, speed)
+    double eta, lam;        // sender's belief, information form
+    bool witness;           // sender directly observes this topic
 };
 
-// The consensus state ONE vehicle carries across all its topics. Sees only heard
-// beacons. Eigen-free, header-stable (the TrackManager, if used, lives behind
-// Impl so this header stays dependency-light).
-class AlertConsensus {
-public:
-    explicit AlertConsensus(const ConsensusConfig& cfg = {});
-    ~AlertConsensus();
-    AlertConsensus(AlertConsensus&&) noexcept;
-    AlertConsensus& operator=(AlertConsensus&&) noexcept;
+class ConsensusNode {
+  public:
+    ConsensusNode(const ConsensusConfig& cfg, bool is_witness,
+                  int witness_decision)
+        : witness(is_witness), cfg_(cfg) {
+        double mu0, sig;
+        if (is_witness) {
+            mu0 = decision_to_x(witness_decision, cfg.n_decisions);
+            sig = cfg.sigma_witness;
+        } else {
+            mu0 = cfg.x_uninformed;
+            sig = cfg.sigma_uninformed;
+        }
+        prior_eta = mu0 / (sig * sig);
+        prior_lam = 1.0 / (sig * sig);
+        bcast_eta = prior_eta;
+        bcast_lam = prior_lam;
+    }
 
-    // Declare/refresh this vehicle's OWN observation of a topic. `decision` is the
-    // observed binary state (present/absent); passing witness=false makes it an
-    // uninformed participant (weak prior at 0.5). Overwrites the prior (§3.1).
-    void observe(uint8_t topic, bool decision, bool witness = true);
+    // Re-observe (witness prior changed -- e.g. the hazard state flipped).
+    void set_witness(int decision) {
+        witness = true;
+        const double sig = cfg_.sigma_witness;
+        prior_eta = decision_to_x(decision, cfg_.n_decisions) / (sig * sig);
+        prior_lam = 1.0 / (sig * sig);
+    }
 
-    // One beacon round at time t: fuse every heard neighbour beacon's alert
-    // beliefs (§3.3), then recompute each topic's broadcastable belief (§3.4).
-    void step(double t, const std::vector<Beacon>& heard);
+    void belief(double t, double& eta, double& lam) const {
+        eta = prior_eta; lam = prior_lam;
+        for (const auto& [k, m] : in_)
+            if (t - m.t <= cfg_.lost_after_s) { eta += m.eta; lam += m.lam; }
+    }
+    double mu(double t) const {
+        double e, l; belief(t, e, l); return e / l;
+    }
+    int decision(double t) const {
+        return x_to_decision(mu(t), cfg_.n_decisions);
+    }
 
-    // This vehicle's current belief/decision on a topic (§3.4).
-    AlertState state(uint8_t topic, double t) const;
+    // One beacon round; `heard` = every neighbour belief physically received.
+    void step(double t, const std::vector<HeardBelief>& heard) {
+        const auto& cfg = cfg_;
+        std::unordered_map<std::string, std::string> keys;
+        if (cfg.stitch) {
+            std::vector<Beacon> frame;
+            frame.reserve(heard.size());
+            for (const HeardBelief& h : heard) frame.push_back(*h.beacon);
+            for (const auto& [eid, tr] : tracks_.update(t, frame))
+                keys[eid] = "T" + std::to_string(tr);
+        } else {
+            for (const HeardBelief& h : heard) keys[h.beacon->eid] = h.beacon->eid;
+        }
 
-    // The alert beliefs to piggyback on THIS vehicle's outgoing beacon this round
-    // (one per topic it participates in) — what §3.4 broadcasts.
-    std::vector<AlertBelief> broadcast(double t) const;
+        for (const HeardBelief& h : heard) {
+            const std::string& key = keys.at(h.beacon->eid);
+            auto prev = in_.find(key);
+            // through the smoothness potential
+            double m_eta = 0.0, m_lam = 0.0;
+            if (h.lam > 1e-12) {
+                m_lam = 1.0 / (1.0 / h.lam + cfg.sigma_consensus * cfg.sigma_consensus);
+                m_eta = m_lam * (h.eta / h.lam);
+            }
+            const double cap = h.witness ? cfg.cap_witness : cfg.cap_hearsay;
+            if (m_lam > cap) { m_eta *= cap / m_lam; m_lam = cap; }
+            if (cfg.robust_c > 0 && m_lam > 1e-12) {
+                const double own_mu = bcast_eta / std::max(bcast_lam, 1e-12);
+                const double M = std::fabs(m_eta / m_lam - own_mu) * std::sqrt(m_lam);
+                const double w = std::min(1.0, cfg.robust_c / std::max(M, 1e-12));
+                m_eta *= w; m_lam *= w;
+            }
+            if (prev != in_.end()) {          // damp against the old message
+                const double g = cfg.damping;
+                m_eta = g * m_eta + (1 - g) * prev->second.eta;
+                m_lam = g * m_lam + (1 - g) * prev->second.lam;
+            }
+            in_[key] = {m_eta, m_lam, t};
+        }
 
-private:
-    struct Impl;
-    std::unique_ptr<Impl> p_;
+        // bounded memory: drop long-dead entries
+        for (auto it = in_.begin(); it != in_.end();)
+            it = (t - it->second.t > 4 * cfg.lost_after_s) ? in_.erase(it) : ++it;
+
+        belief(t, bcast_eta, bcast_lam);
+    }
+
+    bool witness;
+    double bcast_eta, bcast_lam;      // belief actually broadcast last round
+
+  private:
+    struct InMsg { double eta, lam, t; };
+    ConsensusConfig cfg_;
+    double prior_eta, prior_lam;
+    std::unordered_map<std::string, InMsg> in_;
+    TrackManager tracks_;             // used only in stitch mode
 };
 
-}  // namespace ara::osi::v2v
+}  // namespace meshtopo

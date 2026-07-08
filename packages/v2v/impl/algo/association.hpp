@@ -1,44 +1,90 @@
-// V2V SLAM — lift rotating ephemeral IDs into persistent tracks.
+// Stage 1 -- lift rotating ephemeral ids into persistent tracks.
+// 1:1 port of mesh_topo/estimator/association.py (TrackManager): a vanished
+// EID is stitched to a recently-lost track by continuity of the global-frame
+// velocity vector, greedy nearest assignment under a gate. With rotation off
+// this reduces to the identity map.
 //
-// Port of mesh_topo/estimator/association.py. The estimator never sees true ids.
-// As long as an EID persists it maps to a stable track. When EIDs rotate, a
-// newly-appeared EID is stitched to a recently-lost track by continuity of the
-// GLOBAL-frame velocity vector (heading+speed) — the cue that survives rotation —
-// via greedy nearest assignment under a gating threshold. With rotation off this
-// reduces to the identity map. (HANDOFF §3 stage 1.)
-
+// Ordering parity with the Python: track ids are assigned sequentially, and
+// Python iterates its dicts in insertion order == creation order, so we keep
+// tracks in a vector indexed by id and iterate ascending.
 #pragma once
-
-#include <map>
+#include <cmath>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
-#include <Eigen/Dense>
+#include "beacons.hpp"
+#include "linalg.hpp"
 
-#include "beacon.hpp"
+namespace meshtopo {
 
-namespace ara::osi::v2v {
-
-// Global-frame velocity vector of a beacon: speed * (cos h, sin h), h in rad.
-Eigen::Vector2d beacon_vel(const Beacon& b);
+inline Vec2 beacon_vel(const Beacon& b) {
+    const double h = b.heading_deg * M_PI / 180.0;
+    return {b.speed_mps * std::cos(h), b.speed_mps * std::sin(h)};
+}
 
 class TrackManager {
-public:
-    explicit TrackManager(double gate_vel = 6.0, double lost_after_s = 3.0)
-        : gate_vel_(gate_vel), lost_after_s_(lost_after_s) {}
+  public:
+    double gate_vel = 6.0;       // max |dv| (m/s) to stitch
+    double lost_after_s = 3.0;   // a track is "lost" after this long unseen
 
-    // Update with one frame's beacons at time t; returns eid -> track_id for
-    // every beacon in the frame. Mirrors TrackManager.update() exactly.
-    std::map<std::string, int> update(double t, const std::vector<Beacon>& frame);
+    // Per-frame eid -> track mapping (mirrors TrackManager.update()).
+    std::unordered_map<std::string, int> update(double t,
+                                                const std::vector<Beacon>& frame) {
+        std::unordered_map<std::string, int> mapping;
+        std::vector<const Beacon*> unknown;
+        std::vector<char> seen(last_.size(), 0);
+        for (const Beacon& b : frame) {
+            auto it = eid_track_.find(b.eid);
+            if (it != eid_track_.end()) {
+                mapping[b.eid] = it->second;
+                last_[it->second] = {t, beacon_vel(b)};
+                seen[it->second] = 1;
+            } else {
+                unknown.push_back(&b);
+            }
+        }
 
-private:
-    int new_track(double t, const Eigen::Vector2d& vel);
+        // candidate "lost" tracks: not seen this frame, recently alive
+        // (creation order, like Python's dict iteration)
+        std::vector<int> lost;
+        for (int tr = 0; tr < static_cast<int>(last_.size()); ++tr)
+            if (!seen[tr] && (t - last_[tr].first) <= lost_after_s)
+                lost.push_back(tr);
 
-    double gate_vel_;
-    double lost_after_s_;
-    std::map<std::string, int>                          eid_track_;   // active EID -> track
-    std::map<int, std::pair<double, Eigen::Vector2d>>   track_last_;  // track -> (t, vel)
-    int                                                 next_ = 0;
+        // greedy velocity-continuity stitching of new EIDs to lost tracks
+        for (const Beacon* b : unknown) {
+            const Vec2 v = beacon_vel(*b);
+            int best = -1;
+            double best_d = gate_vel;
+            for (int k = 0; k < static_cast<int>(lost.size()); ++k) {
+                const double d = (v - last_[lost[k]].second).norm();
+                if (d < best_d) { best_d = d; best = k; }
+            }
+            int tr;
+            if (best >= 0) {
+                tr = lost[best];
+                lost.erase(lost.begin() + best);
+            } else {
+                tr = static_cast<int>(last_.size());
+                last_.push_back({t, v});
+            }
+            eid_track_[b->eid] = tr;
+            last_[tr] = {t, v};
+            mapping[b->eid] = tr;
+        }
+
+        // retire EID bindings that didn't appear (track survives for stitching)
+        for (auto it = eid_track_.begin(); it != eid_track_.end();) {
+            if (!mapping.count(it->first)) it = eid_track_.erase(it);
+            else ++it;
+        }
+        return mapping;
+    }
+
+  private:
+    std::unordered_map<std::string, int> eid_track_;   // active EID -> track
+    std::vector<std::pair<double, Vec2>> last_;        // track id -> (t, vel)
 };
 
-}  // namespace ara::osi::v2v
+}  // namespace meshtopo

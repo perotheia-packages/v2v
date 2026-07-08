@@ -53,11 +53,26 @@ class V2vProbeLib:
         sys.path.insert(0, str(_WS.parent / "artheia"))
         from artheia.gen_server.probe import ArtheiaContext
 
-        art = _WS / "system" / "apps" / "component.art"
+        # Parse the PACKAGE .art (where OsiV2v is a real NodeDecl carrying the
+        # tipc address + V2vCtlIf ports) — NOT the app composition.art, which
+        # only prototypes OsiV2v (imported) and has no NodeDecl for the probe's
+        # RemoteRef namespace to bind.
+        art = _WS / "packages" / "v2v" / "package.art"
         proto = _WS / "proto"
         ctx = ArtheiaContext(str(art), proto_root=str(proto))
+        # CRITICAL: bind the probe's OWN source at a UNIQUE instance, NOT OsiV2v's
+        # declared instance (0). `ctx.probe("OsiV2v")` with no instance override
+        # IMPERSONATES the node — it binds 0x800100A0:0, the SAME address the live
+        # OsiV2v mux listens on. TIPC name binds are anycast, so the probe's own
+        # connect then load-balances onto its OWN listen socket instead of the
+        # node's mux → the call frame never reaches OsiV2v and times out. A
+        # pid-derived source instance (the same trick tdb_client uses for TdbSup)
+        # gives the probe a distinct address; replies still route by TYPE. Only
+        # impersonate the node's exact address when the node is NOT running.
+        import os
+        probe_inst = (os.getpid() & 0x7FFF) | 0x8000
         try:
-            probe = ctx.probe("OsiV2v").start()
+            probe = ctx.probe("OsiV2v", instance=probe_inst).start()
         except Exception as e:  # noqa: BLE001
             from robot.api import SkipExecution
             raise SkipExecution("OsiV2v not reachable — `theia start` first (%s)" % e)
