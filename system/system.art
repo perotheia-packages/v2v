@@ -1,0 +1,16 @@
+// v2v — workspace aggregator: `artheia parse system/system.art` validates the
+// whole tree (this package's dev/test app + the framework imports). Lives at the
+// workspace root as `package system`; importing system.apps.* makes the resolver
+// use system/apps/component.art (the real cluster) as that package's entry file.
+// A system.art INSIDE system/apps/ would shadow component.art (_PKG_ENTRY_PRIORITY
+// prefers system.art) and resolve the forward-decl STUB instead. The real cluster
+// body is in system/apps/component.art.
+
+package system
+
+import system.supervisor.*
+import system.apps.*
+
+// The package's own single-node app cluster (defined with a body in
+// system/apps/component.art). Forward-declared here for the aggregate parse.
+extern cluster V2vRig { }

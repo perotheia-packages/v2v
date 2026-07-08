@@ -1,0 +1,16 @@
+# GENERATED trees (gen-app / gen-manifest / install output — never committed).
+# The scaffold's hand-written build shims (proto/*/BUILD.bazel, apps/__init__.py)
+# are re-included so `bazel build` works from a fresh clone before any gen-app.
+/apps/*
+!/apps/__init__.py
+/proto/*
+!/proto/BUILD.bazel
+!/proto/system/
+/proto/system/apps/*
+!/proto/system/apps/BUILD.bazel
+/install/
+/dist/
+/manifest/apps/
+/bazel-*
+__pycache__/
+*.pyc

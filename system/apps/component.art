@@ -1,0 +1,27 @@
+// v2v — the dev/test app that starts the OsiV2v node in isolation.
+//
+// gen-app --kind fc on THIS file emits the runnable under apps/ (gitignored) that
+// `theia install` stages + `theia start` runs; gen-manifest reads the cluster.
+//
+// It is an APP (`package system.apps`, the demo's convention), NOT the package
+// itself — so `--out apps` and the derived //apps/... bazel label agree. It
+// IMPORTS packages.v2v and prototypes OsiV2v, LINKING the package's prebuilt
+// impl (it does not regenerate it).
+//
+// v2v-only harness: OsiV2v's `beacons_in` receiver is left unconnected — the RF
+// probe (test/v2v.robot) feeds beacons through V2vCtlIf.InjectBeacon over TIPC
+// (the port connector) and reads back GetAlertDecision / GetConstellation, so the
+// estimator + consensus are exercised in isolation without the mesh transport
+// (packages.meshtastic is a SEPARATE package a full app would also compose).
+
+package system.apps
+
+import packages.v2v.*
+
+composition V2vApp {
+    prototype OsiV2v v2v
+}
+
+cluster V2vRig {
+    composition V2vApp app
+}

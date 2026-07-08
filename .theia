@@ -1,0 +1,3 @@
+THEIA_ROOT=../../theia
+name=v2v
+kind=package
